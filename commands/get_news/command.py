@@ -5,6 +5,7 @@ or for use as a step in a briefing routine.
 """
 
 import calendar
+import time
 from typing import Any, Dict, List
 
 import feedparser
@@ -35,6 +36,12 @@ from jarvis_command_sdk import (
     PreRouteResult,
     RequestInformation,
 )
+
+# Board tiles came with SDK 0.25.0; on an older node the command works and offers no tile.
+try:
+    from jarvis_command_sdk import BoardTile, ListTile, TileRow
+except ImportError:  # pragma: no cover - older SDK
+    BoardTile = ListTile = TileRow = None
 
 # Spoken word number → int. The LLM normally handles this; for pre-route we
 # only support common small counts so "top three headlines" routes deterministically.
@@ -91,6 +98,18 @@ _DEFAULT_FEEDS: Dict[str, List[str]] = {
 }
 
 _CATEGORIES = list(_DEFAULT_FEEDS.keys())
+
+
+def _age(ts: int) -> str:
+    """'12m ago', '3h ago', '2d ago' for a Unix time; '' when unknown."""
+    if not ts:
+        return ""
+    mins = max(0, int(time.time() - ts) // 60)
+    if mins < 60:
+        return f"{mins}m ago" if mins else "just now"
+    if mins < 24 * 60:
+        return f"{mins // 60}h ago"
+    return f"{mins // (24 * 60)}d ago"
 
 
 class NewsCommand(IJarvisCommand):
@@ -166,6 +185,55 @@ class NewsCommand(IJarvisCommand):
 
     def generate_adapter_examples(self) -> List[CommandExample]:
         return self.generate_prompt_examples()
+
+    # ------------------------------------------------------------------
+    # Board tile
+    # ------------------------------------------------------------------
+
+    @property
+    def board_tiles(self) -> list:
+        if BoardTile is None:
+            return []
+        # The store's sample (SDK 0.26.0); an older SDK's BoardTile has no preview.
+        preview = {}
+        if "preview" in getattr(BoardTile, "__dataclass_fields__", {}):
+            preview["preview"] = ListTile(rows=[
+                TileRow("City council approves overnight bus routes after a year of delays", "AP News · 18m ago", "newspaper-variant"),
+                TileRow("Storm system brings heavy snow to the northern Plains", "BBC News · 42m ago", "newspaper-variant"),
+                TileRow("Lawmakers reach tentative deal on rail safety funding", "AP News · 1h ago", "newspaper-variant"),
+                TileRow("Researchers map deep-sea vents off the Azores", "BBC News · 2h ago", "newspaper-variant"),
+                TileRow("Airport security lines ease as holiday travel peaks", "AP News · 3h ago", "newspaper-variant"),
+            ], more=7)
+        return [
+            BoardTile(
+                id="headlines",
+                title="Headlines",
+                shape="list",
+                description="The latest news headlines for a category, newest first",
+                params=[
+                    JarvisParameter(
+                        "category", "string", required=False, default="general",
+                        description="News category", enum_values=_CATEGORIES,
+                    ),
+                ],
+                refresh_seconds=900,
+                **preview,
+            ),
+        ]
+
+    def tile_data(self, tile_id: str, params: Dict[str, Any], request_info: RequestInformation):
+        """The "headlines" tile: the newest headlines from the category's built-in feeds."""
+        if tile_id != "headlines":
+            raise ValueError(f"Unknown tile {tile_id!r}")
+        category = params.get("category") or "general"
+        articles = self._fetch_articles(list(_DEFAULT_FEEDS.get(category, _DEFAULT_FEEDS["general"])))
+        if not articles:
+            raise ValueError("No headlines: the news feeds failed or returned nothing")
+        rows = [
+            TileRow(a["title"], " · ".join(x for x in (a["source"], _age(a["published_ts"])) if x), "newspaper-variant")
+            for a in articles
+        ]
+        return ListTile(rows=rows)
 
     # ------------------------------------------------------------------
     # Fast-path patterns — bypass the LLM for the common shapes.
@@ -357,7 +425,7 @@ class NewsCommand(IJarvisCommand):
 
         # Format published date and remove sort key
         for article in all_articles:
-            pp = article.pop("_sort_ts")
+            article["published_ts"] = article.pop("_sort_ts")
             pub = article.pop("published", None)
             if pub:
                 try:
